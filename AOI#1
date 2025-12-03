@@ -1,0 +1,847 @@
+
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Wafer/Array Visual Inspection Desktop App (Tkinter, Pillow, NumPy)
+
+Features
+- Load inspection image (PNG/JPG/BMP)
+- Declare master unit by selecting a rectangular ROI with the mouse
+- Declare unit size (tile width/height), pitch (distance between unit centers), rows/cols, and top-left offset
+- Optional map CSV (0/1) to skip non-existent cells
+- Choose metric: NCC (normalized cross-correlation) or MSE
+- Thresholding to flag FAILs
+- Visual overlay of PASS/FAIL per unit with score labels
+- Export results to CSV
+- Save/load inspection recipes
+- Zoom and pan functionality
+
+Dependencies: tkinter (standard), pillow, numpy, pandas, matplotlib (optional for colormap)
+Note: Avoids OpenCV/skimage to keep environment lightweight.
+
+Author: M365 Copilot
+"""
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from PIL import Image, ImageTk, ImageDraw, ImageFilter, ImageEnhance
+import numpy as np
+import pandas as pd
+import os
+import json
+
+class InspectionApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Automated Visual Inspection")
+        self.geometry("1200x800")
+
+        # State
+        self.img_path = None
+        self.image = None  # PIL Image
+        self.image_tk = None
+        self.template = None  # PIL Image ROI for master unit
+        self.roi_start = None
+        self.roi_rect_id = None
+        self.overlay_boxes = []
+        self.results_df = None
+        self.map_mask = None  # ndarray (rows, cols) with 1 for present, 0 for skip
+        
+        # Image preprocessing variables
+        self.use_preprocessing = tk.BooleanVar(value=True)
+        self.blur_radius = tk.IntVar(value=2)
+        self.contrast_factor = tk.DoubleVar(value=1.5)
+        self.brightness_threshold = tk.IntVar(value=200)
+        
+        # Zoom and pan variables
+        self.zoom_factor = 1.0
+        self.min_zoom = 0.1
+        self.max_zoom = 10.0
+        self.pan_offset_x = 0
+        self.pan_offset_y = 0
+        self.pan_start_x = 0
+        self.pan_start_y = 0
+
+        # Parameters
+        self.tile_w = tk.IntVar(value=48)
+        self.tile_h = tk.IntVar(value=48)
+        self.pitch_x = tk.IntVar(value=50)
+        self.pitch_y = tk.IntVar(value=50)
+        self.rows = tk.IntVar(value=10)
+        self.cols = tk.IntVar(value=10)
+        self.offset_x = tk.IntVar(value=0)
+        self.offset_y = tk.IntVar(value=0)
+        self.metric = tk.StringVar(value="NCC")
+        self.threshold = tk.DoubleVar(value=0.80)
+        
+        # Auto-alignment parameters
+        self.auto_align_enabled = tk.BooleanVar(value=True)
+        self.search_range = tk.IntVar(value=20)  # pixels to search around offset
+
+        # Layout
+        self.create_widgets()
+        self.bind_shortcuts()
+
+    def create_widgets(self):
+        # Top toolbar
+        toolbar = tk.Frame(self)
+        toolbar.pack(side=tk.TOP, fill=tk.X)
+        tk.Button(toolbar, text="Open Image", command=self.open_image).pack(side=tk.LEFT, padx=4, pady=4)
+        tk.Button(toolbar, text="Set Master (ROI)", command=self.enable_roi_mode).pack(side=tk.LEFT, padx=4)
+        tk.Button(toolbar, text="Load Map CSV", command=self.load_map_csv).pack(side=tk.LEFT, padx=4)
+        tk.Button(toolbar, text="🎯 Auto-Align", command=self.auto_align_offset, bg='lightyellow').pack(side=tk.LEFT, padx=4)
+        tk.Button(toolbar, text="Run Inspection", command=self.run_inspection).pack(side=tk.LEFT, padx=4)
+        tk.Button(toolbar, text="Export CSV", command=self.export_csv).pack(side=tk.LEFT, padx=4)
+        
+        # Recipe buttons
+        tk.Button(toolbar, text="💾 Save Recipe", command=self.save_recipe, bg='lightblue').pack(side=tk.LEFT, padx=4)
+        tk.Button(toolbar, text="📂 Load Recipe", command=self.load_recipe, bg='lightgreen').pack(side=tk.LEFT, padx=4)
+        
+        # Preview preprocessing button
+        tk.Button(toolbar, text="👁️ Preview Enhancement", command=self.preview_preprocessing, bg='lightyellow').pack(side=tk.LEFT, padx=4)
+
+        # Zoom controls
+        zoom_frame = tk.Frame(toolbar)
+        zoom_frame.pack(side=tk.RIGHT, padx=4)
+        tk.Button(zoom_frame, text="🔍−", command=self.zoom_out, width=3).pack(side=tk.LEFT, padx=2)
+        self.zoom_label = tk.Label(zoom_frame, text="100%", width=6, font=('Arial', 9, 'bold'))
+        self.zoom_label.pack(side=tk.LEFT, padx=2)
+        tk.Button(zoom_frame, text="🔍+", command=self.zoom_in, width=3).pack(side=tk.LEFT, padx=2)
+        tk.Button(zoom_frame, text="Fit", command=self.fit_to_screen, width=4).pack(side=tk.LEFT, padx=2)
+        tk.Button(zoom_frame, text="1:1", command=self.reset_zoom, width=4).pack(side=tk.LEFT, padx=2)
+
+        # Parameters panel
+        params = tk.LabelFrame(self, text="Parameters")
+        params.pack(side=tk.TOP, fill=tk.X, padx=6, pady=6)
+
+        def add_entry(frame, label, var):
+            row = tk.Frame(frame)
+            row.pack(side=tk.LEFT, padx=8)
+            tk.Label(row, text=label).pack(side=tk.TOP)
+            tk.Entry(row, textvariable=var, width=8).pack(side=tk.TOP)
+
+        add_entry(params, "Tile W", self.tile_w)
+        add_entry(params, "Tile H", self.tile_h)
+        add_entry(params, "Pitch X", self.pitch_x)
+        add_entry(params, "Pitch Y", self.pitch_y)
+        add_entry(params, "Rows", self.rows)
+        add_entry(params, "Cols", self.cols)
+        add_entry(params, "Offset X", self.offset_x)
+        add_entry(params, "Offset Y", self.offset_y)
+
+        mrow = tk.Frame(params)
+        mrow.pack(side=tk.LEFT, padx=8)
+        tk.Label(mrow, text="Metric").pack(side=tk.TOP)
+        ttk.Combobox(mrow, textvariable=self.metric, values=["NCC", "MSE"], width=8, state="readonly").pack(side=tk.TOP)
+
+        trow = tk.Frame(params)
+        trow.pack(side=tk.LEFT, padx=8)
+        tk.Label(trow, text="Threshold").pack(side=tk.TOP)
+        tk.Entry(trow, textvariable=self.threshold, width=8).pack(side=tk.TOP)
+        
+        # Auto-align settings
+        align_frame = tk.Frame(params)
+        align_frame.pack(side=tk.LEFT, padx=8)
+        tk.Checkbutton(align_frame, text="Auto-Align", variable=self.auto_align_enabled).pack(side=tk.TOP)
+        search_row = tk.Frame(align_frame)
+        search_row.pack(side=tk.TOP)
+        tk.Label(search_row, text="Range:", font=('Arial', 8)).pack(side=tk.LEFT)
+        tk.Entry(search_row, textvariable=self.search_range, width=5).pack(side=tk.LEFT)
+        
+        # Image Enhancement Panel
+        enhance_panel = tk.LabelFrame(self, text="Image Enhancement (for white anomaly detection)")
+        enhance_panel.pack(side=tk.TOP, fill=tk.X, padx=6, pady=6)
+        
+        tk.Checkbutton(enhance_panel, text="Enable Enhancement", variable=self.use_preprocessing).pack(side=tk.LEFT, padx=8)
+        
+        def add_enhance_entry(frame, label, var, from_, to, resolution=1):
+            row = tk.Frame(frame)
+            row.pack(side=tk.LEFT, padx=8)
+            tk.Label(row, text=label, font=('Arial', 8)).pack(side=tk.TOP)
+            scale = tk.Scale(row, from_=from_, to=to, resolution=resolution, 
+                            variable=var, orient=tk.HORIZONTAL, length=100)
+            scale.pack(side=tk.TOP)
+        
+        add_enhance_entry(enhance_panel, "Blur Radius", self.blur_radius, 0, 10, 1)
+        add_enhance_entry(enhance_panel, "Contrast", self.contrast_factor, 1.0, 3.0, 0.1)
+        add_enhance_entry(enhance_panel, "Brightness Threshold", self.brightness_threshold, 150, 255, 5)
+        
+        tk.Label(params, text="NCC: PASS if score ≥ threshold (0..1) | MSE: PASS if score ≤ threshold").pack(side=tk.LEFT, padx=12)
+
+        # Canvas for image + overlay
+        self.canvas = tk.Canvas(self, bg="gray", width=1100, height=600)
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+        self.canvas.bind("<Button-1>", self.on_canvas_click)
+        self.canvas.bind("<B1-Motion>", self.on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_canvas_release)
+        
+        # Pan with middle mouse button
+        self.canvas.bind("<Button-2>", self.start_pan)
+        self.canvas.bind("<B2-Motion>", self.pan_image)
+        
+        # Mouse wheel zoom
+        self.canvas.bind("<MouseWheel>", self.mouse_wheel_zoom)
+        self.canvas.bind("<Button-4>", self.mouse_wheel_zoom)  # Linux
+        self.canvas.bind("<Button-5>", self.mouse_wheel_zoom)  # Linux
+
+        # Bottom status
+        self.status = tk.StringVar(value="Ready")
+        tk.Label(self, textvariable=self.status, anchor="w").pack(side=tk.BOTTOM, fill=tk.X)
+
+    def bind_shortcuts(self):
+        """Bind keyboard shortcuts"""
+        self.bind('<Control-plus>', lambda e: self.zoom_in())
+        self.bind('<Control-equal>', lambda e: self.zoom_in())
+        self.bind('<Control-minus>', lambda e: self.zoom_out())
+        self.bind('<Control-0>', lambda e: self.reset_zoom())
+        self.bind('<Control-f>', lambda e: self.fit_to_screen())
+        self.bind('<Control-s>', lambda e: self.save_recipe())
+        self.bind('<Control-o>', lambda e: self.load_recipe())
+        self.bind('<Control-a>', lambda e: self.auto_align_offset())
+
+    # --- Auto-Alignment Function ---
+    def auto_align_offset(self):
+        """Automatically find the best offset by searching around the current offset"""
+        if self.image is None:
+            messagebox.showinfo("Info", "Open an image first.")
+            return
+        if self.template is None:
+            messagebox.showinfo("Info", "Set master template (ROI) first.")
+            return
+        
+        self.status.set("Auto-aligning... Please wait.")
+        self.update()
+        
+        try:
+            img_arr = np.array(self.image)
+            temp_arr = np.array(self.template)
+            
+            tile_w = int(self.tile_w.get())
+            tile_h = int(self.tile_h.get())
+            ox = int(self.offset_x.get())
+            oy = int(self.offset_y.get())
+            search_range = int(self.search_range.get())
+            
+            best_score = -float('inf')
+            best_offset_x = ox
+            best_offset_y = oy
+            
+            # Search in a grid around the current offset
+            search_step = max(1, search_range // 10)  # 10 steps in each direction
+            
+            for dy in range(-search_range, search_range + 1, search_step):
+                for dx in range(-search_range, search_range + 1, search_step):
+                    test_x = ox + dx
+                    test_y = oy + dy
+                    
+                    # Check bounds
+                    if test_x < 0 or test_y < 0:
+                        continue
+                    if test_x + tile_w > img_arr.shape[1] or test_y + tile_h > img_arr.shape[0]:
+                        continue
+                    
+                    # Extract tile
+                    tile = img_arr[test_y:test_y+tile_h, test_x:test_x+tile_w]
+                    
+                    # Compute NCC score
+                    score = self.compute_score(tile, temp_arr, 'NCC')
+                    
+                    if score > best_score:
+                        best_score = score
+                        best_offset_x = test_x
+                        best_offset_y = test_y
+            
+            # Update offsets
+            offset_change_x = best_offset_x - ox
+            offset_change_y = best_offset_y - oy
+            
+            self.offset_x.set(best_offset_x)
+            self.offset_y.set(best_offset_y)
+            
+            self.status.set(f"Auto-aligned! Offset adjusted by ({offset_change_x:+d}, {offset_change_y:+d}) | Score: {best_score:.3f}")
+            
+            # Visual feedback - draw the aligned position
+            self.highlight_aligned_position(best_offset_x, best_offset_y, tile_w, tile_h)
+            
+            messagebox.showinfo("Auto-Align Complete", 
+                              f"Best alignment found!\n\n"
+                              f"New Offset: ({best_offset_x}, {best_offset_y})\n"
+                              f"Adjustment: ({offset_change_x:+d}, {offset_change_y:+d})\n"
+                              f"Match Score: {best_score:.3f}")
+            
+        except Exception as e:
+            messagebox.showerror("Error", f"Auto-alignment failed:\n{str(e)}")
+            self.status.set("Auto-alignment failed")
+
+    def highlight_aligned_position(self, x, y, w, h):
+        """Highlight the aligned position on the canvas"""
+        cx0, cy0 = self.image_to_canvas_coords(x, y)
+        cx1, cy1 = self.image_to_canvas_coords(x + w, y + h)
+        
+        # Draw a temporary highlight
+        highlight_id = self.canvas.create_rectangle(
+            cx0, cy0, cx1, cy1, 
+            outline='cyan', width=3, dash=(8, 4)
+        )
+        
+        # Remove highlight after 3 seconds
+        self.after(3000, lambda: self.canvas.delete(highlight_id))
+
+    # --- Recipe Management ---
+    def save_recipe(self):
+        """Save current parameters as a recipe"""
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json",
+            filetypes=[("Recipe Files", "*.json"), ("All Files", "*.*")],
+            title="Save Recipe"
+        )
+        if not path:
+            return
+        
+        try:
+            recipe = {
+                'tile_w': self.tile_w.get(),
+                'tile_h': self.tile_h.get(),
+                'pitch_x': self.pitch_x.get(),
+                'pitch_y': self.pitch_y.get(),
+                'rows': self.rows.get(),
+                'cols': self.cols.get(),
+                'offset_x': self.offset_x.get(),
+                'offset_y': self.offset_y.get(),
+                'metric': self.metric.get(),
+                'threshold': self.threshold.get(),
+                'auto_align_enabled': self.auto_align_enabled.get(),
+                'search_range': self.search_range.get(),
+                'use_preprocessing': self.use_preprocessing.get(),
+                'blur_radius': self.blur_radius.get(),
+                'contrast_factor': self.contrast_factor.get(),
+                'brightness_threshold': self.brightness_threshold.get(),
+                'image_path': self.img_path if self.img_path else "",
+                'map_mask_shape': self.map_mask.shape if self.map_mask is not None else None
+            }
+            
+            # Save the recipe JSON
+            with open(path, 'w') as f:
+                json.dump(recipe, f, indent=2)
+            
+            # Save the template image if it exists
+            if self.template is not None:
+                template_path = path.replace('.json', '_template.png')
+                self.template.save(template_path)
+                self.status.set(f"Recipe and template saved: {os.path.basename(path)}")
+                messagebox.showinfo("Success", 
+                    f"Recipe saved successfully to:\n{path}\n\n"
+                    f"Template saved to:\n{template_path}")
+            else:
+                self.status.set(f"Recipe saved: {os.path.basename(path)}")
+                messagebox.showinfo("Success", f"Recipe saved successfully to:\n{path}")
+                
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to save recipe:\n{str(e)}")
+
+    def load_recipe(self):
+        """Load parameters from a recipe file"""
+        path = filedialog.askopenfilename(
+            filetypes=[("Recipe Files", "*.json"), ("All Files", "*.*")],
+            title="Load Recipe"
+        )
+        if not path:
+            return
+    
+        try:
+            with open(path, 'r') as f:
+                recipe = json.load(f)
+            
+            # Load parameters
+            self.tile_w.set(recipe.get('tile_w', 48))
+            self.tile_h.set(recipe.get('tile_h', 48))
+            self.pitch_x.set(recipe.get('pitch_x', 50))
+            self.pitch_y.set(recipe.get('pitch_y', 50))
+            self.rows.set(recipe.get('rows', 10))
+            self.cols.set(recipe.get('cols', 10))
+            self.offset_x.set(recipe.get('offset_x', 0))
+            self.offset_y.set(recipe.get('offset_y', 0))
+            self.metric.set(recipe.get('metric', 'NCC'))
+            self.threshold.set(recipe.get('threshold', 0.80))
+            self.auto_align_enabled.set(recipe.get('auto_align_enabled', True))
+            self.search_range.set(recipe.get('search_range', 20))
+            self.use_preprocessing.set(recipe.get('use_preprocessing', True))
+            self.blur_radius.set(recipe.get('blur_radius', 2))
+            self.contrast_factor.set(recipe.get('contrast_factor', 1.5))
+            self.brightness_threshold.set(recipe.get('brightness_threshold', 200))
+            
+            # Load the template image if it exists
+            template_path = path.replace('.json', '_template.png')
+            if os.path.exists(template_path):
+                try:
+                    self.template = Image.open(template_path).convert("RGB")
+                    self.status.set(f"Recipe and template loaded: {os.path.basename(path)}")
+                except Exception as e:
+                    messagebox.showwarning("Warning", f"Could not load template image:\n{str(e)}")
+                    self.template = None
+            else:
+                messagebox.showwarning("Warning", 
+                    "Template image not found.\n"
+                    "You may need to set the master ROI again.")
+                self.template = None
+            
+            # Optionally load the image if path exists
+            image_path = recipe.get('image_path', '')
+            if image_path and os.path.exists(image_path):
+                try:
+                    img = Image.open(image_path).convert("RGB")
+                    self.img_path = image_path
+                    self.image = img
+                    self.zoom_factor = 1.0
+                    self.pan_offset_x = 0
+                    self.pan_offset_y = 0
+                    self.update_canvas_image()
+                    
+                    # Auto-align if enabled and template was loaded
+                    if self.auto_align_enabled.get() and self.template is not None:
+                        self.after(500, self.auto_align_offset)
+                        
+                except Exception as e:
+                    messagebox.showwarning("Warning", f"Could not load image:\n{str(e)}")
+            
+            messagebox.showinfo("Success", 
+                f"Recipe loaded successfully!\n\n"
+                f"Template: {'✓ Loaded' if self.template else '✗ Not found'}\n"
+                f"Image: {'✓ Loaded' if self.image else '✗ Not found'}")
+                
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to load recipe:\n{str(e)}")
+
+    # --- Zoom Functions ---
+    def zoom_in(self):
+        """Zoom in by 25%"""
+        if self.image is None:
+            return
+        self.zoom_factor = min(self.zoom_factor * 1.25, self.max_zoom)
+        self.update_canvas_image()
+        self.zoom_label.config(text=f"{int(self.zoom_factor * 100)}%")
+
+    def zoom_out(self):
+        """Zoom out by 25%"""
+        if self.image is None:
+            return
+        self.zoom_factor = max(self.zoom_factor / 1.25, self.min_zoom)
+        self.update_canvas_image()
+        self.zoom_label.config(text=f"{int(self.zoom_factor * 100)}%")
+
+    def reset_zoom(self):
+        """Reset zoom to 100%"""
+        if self.image is None:
+            return
+        self.zoom_factor = 1.0
+        self.pan_offset_x = 0
+        self.pan_offset_y = 0
+        self.update_canvas_image()
+        self.zoom_label.config(text="100%")
+
+    def fit_to_screen(self):
+        """Fit image to canvas size"""
+        if self.image is None:
+            return
+        
+        c_w = self.canvas.winfo_width()
+        c_h = self.canvas.winfo_height()
+        if c_w <= 1 or c_h <= 1:
+            c_w, c_h = 1100, 600
+        
+        img_w, img_h = self.image.size
+        zoom_w = c_w / img_w
+        zoom_h = c_h / img_h
+        
+        self.zoom_factor = min(zoom_w, zoom_h) * 0.95
+        self.zoom_factor = max(self.min_zoom, min(self.zoom_factor, self.max_zoom))
+        self.pan_offset_x = 0
+        self.pan_offset_y = 0
+        self.update_canvas_image()
+        self.zoom_label.config(text=f"{int(self.zoom_factor * 100)}%")
+
+    def mouse_wheel_zoom(self, event):
+        """Zoom with mouse wheel"""
+        if self.image is None:
+            return
+        
+        # Determine zoom direction
+        if event.num == 5 or event.delta < 0:
+            factor = 0.9
+        else:
+            factor = 1.1
+        
+        new_zoom = self.zoom_factor * factor
+        new_zoom = max(self.min_zoom, min(new_zoom, self.max_zoom))
+        
+        if new_zoom != self.zoom_factor:
+            self.zoom_factor = new_zoom
+            self.update_canvas_image()
+            self.zoom_label.config(text=f"{int(self.zoom_factor * 100)}%")
+
+    def start_pan(self, event):
+        """Start panning the image"""
+        self.pan_start_x = event.x
+        self.pan_start_y = event.y
+
+    def pan_image(self, event):
+        """Pan the image"""
+        if self.image is None:
+            return
+        
+        dx = event.x - self.pan_start_x
+        dy = event.y - self.pan_start_y
+        
+        self.pan_offset_x += dx
+        self.pan_offset_y += dy
+        
+        self.pan_start_x = event.x
+        self.pan_start_y = event.y
+        
+        self.update_canvas_image()
+
+    # --- Image handling ---
+    def open_image(self):
+        path = filedialog.askopenfilename(title="Open Image", filetypes=[("Image Files", "*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff")])
+        if not path:
+            return
+        try:
+            img = Image.open(path).convert("RGB")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to open image: {e}")
+            return
+        self.img_path = path
+        self.image = img
+        self.zoom_factor = 1.0
+        self.pan_offset_x = 0
+        self.pan_offset_y = 0
+        self.update_canvas_image()
+        self.status.set(f"Loaded: {os.path.basename(path)} | Size: {img.size}")
+        
+        # Auto-align if enabled and template exists
+        if self.auto_align_enabled.get() and self.template is not None:
+            self.after(500, self.auto_align_offset)
+
+    def update_canvas_image(self):
+        if self.image is None:
+            return
+        
+        # Get canvas dimensions
+        c_w = int(self.canvas.winfo_width())
+        c_h = int(self.canvas.winfo_height())
+        if c_w <= 1 or c_h <= 1:
+            c_w, c_h = 1100, 600
+        
+        # Calculate display size with zoom
+        img_w, img_h = self.image.size
+        disp_w = max(1, int(img_w * self.zoom_factor))
+        disp_h = max(1, int(img_h * self.zoom_factor))
+        
+        # Resize image
+        display_img = self.image.resize((disp_w, disp_h), Image.BILINEAR)
+        self.image_tk = ImageTk.PhotoImage(display_img)
+        
+        # Clear and redraw
+        self.canvas.delete("all")
+        
+        # Calculate position with pan offset
+        x_pos = (c_w // 2) + self.pan_offset_x
+        y_pos = (c_h // 2) + self.pan_offset_y
+        
+        self.canvas.create_image(x_pos, y_pos, image=self.image_tk)
+        
+        # Store scale and origin for coordinate conversion
+        self.canvas.scale_factor = self.zoom_factor
+        self.canvas.disp_origin = (x_pos - disp_w // 2, y_pos - disp_h // 2)
+        
+        # Redraw overlays
+        self.redraw_overlays(self.zoom_factor)
+
+    def canvas_to_image_coords(self, x, y):
+        if not hasattr(self.canvas, 'scale_factor'):
+            self.canvas.scale_factor = 1.0
+            self.canvas.disp_origin = (0, 0)
+        ox, oy = self.canvas.disp_origin
+        scale = self.canvas.scale_factor
+        return int((x - ox) / scale), int((y - oy) / scale)
+
+    def image_to_canvas_coords(self, x, y):
+        if not hasattr(self.canvas, 'scale_factor'):
+            self.canvas.scale_factor = 1.0
+            self.canvas.disp_origin = (0, 0)
+        ox, oy = self.canvas.disp_origin
+        scale = self.canvas.scale_factor
+        return int(x * scale + ox), int(y * scale + oy)
+
+    # --- ROI selection ---
+    def enable_roi_mode(self):
+        if self.image is None:
+            messagebox.showinfo("Info", "Open an image first.")
+            return
+        self.status.set("ROI mode: click and drag to select master unit.")
+        self.roi_start = None
+        if self.roi_rect_id:
+            self.canvas.delete(self.roi_rect_id)
+            self.roi_rect_id = None
+
+    def on_canvas_click(self, event):
+        if self.image is None:
+            return
+        self.roi_start = (event.x, event.y)
+
+    def on_canvas_drag(self, event):
+        if self.image is None or self.roi_start is None:
+            return
+        x0, y0 = self.roi_start
+        x1, y1 = event.x, event.y
+        if self.roi_rect_id:
+            self.canvas.delete(self.roi_rect_id)
+        self.roi_rect_id = self.canvas.create_rectangle(x0, y0, x1, y1, outline='yellow', width=2, dash=(4,2))
+
+    def on_canvas_release(self, event):
+        if self.image is None or self.roi_start is None:
+            return
+        x0, y0 = self.roi_start
+        x1, y1 = event.x, event.y
+        self.roi_start = None
+        ix0, iy0 = self.canvas_to_image_coords(x0, y0)
+        ix1, iy1 = self.canvas_to_image_coords(x1, y1)
+        x_min, y_min = min(ix0, ix1), min(iy0, iy1)
+        x_max, y_max = max(ix0, ix1), max(iy0, iy1)
+        x_min = max(0, x_min); y_min = max(0, y_min)
+        x_max = min(self.image.size[0], x_max); y_max = min(self.image.size[1], y_max)
+        if x_max - x_min < 4 or y_max - y_min < 4:
+            messagebox.showinfo("Info", "ROI too small. Try again.")
+            return
+        self.template = self.image.crop((x_min, y_min, x_max, y_max))
+        self.tile_w.set(x_max - x_min)
+        self.tile_h.set(y_max - y_min)
+        self.status.set(f"Master set: size {self.template.size}")
+
+    # --- Map CSV ---
+    def load_map_csv(self):
+        path = filedialog.askopenfilename(title="Load Map CSV", filetypes=[("CSV Files", "*.csv")])
+        if not path:
+            return
+        try:
+            df = pd.read_csv(path, header=None)
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to load CSV: {e}")
+            return
+        mask = df.values
+        mask = (mask != 0).astype(np.uint8)
+        self.map_mask = mask
+        self.rows.set(mask.shape[0])
+        self.cols.set(mask.shape[1])
+        self.status.set(f"Map loaded: {mask.shape[0]}x{mask.shape[1]}")
+
+    # --- Inspection ---
+    def preprocess_image(self, img):
+        """Apply preprocessing to enhance white anomalies"""
+        if not self.use_preprocessing.get():
+            return img
+        
+        try:
+            # Convert to grayscale for processing
+            gray = img.convert('L')
+            
+            # Apply Gaussian blur to reduce noise
+            blur_rad = self.blur_radius.get()
+            if blur_rad > 0:
+                gray = gray.filter(ImageFilter.GaussianBlur(radius=blur_rad))
+            
+            # Enhance contrast
+            contrast_factor = self.contrast_factor.get()
+            enhancer = ImageEnhance.Contrast(gray)
+            gray = enhancer.enhance(contrast_factor)
+            
+            # Apply brightness threshold to isolate bright anomalies
+            threshold = self.brightness_threshold.get()
+            gray_arr = np.array(gray)
+            
+            # Create mask for bright pixels
+            mask = gray_arr > threshold
+            
+            # Create enhanced image
+            enhanced = np.zeros_like(gray_arr)
+            enhanced[mask] = 255  # White anomalies
+            enhanced[~mask] = gray_arr[~mask]  # Keep original for dark areas
+            
+            # Convert back to PIL Image
+            result = Image.fromarray(enhanced.astype(np.uint8))
+            
+            # Convert back to RGB for consistency
+            return result.convert('RGB')
+            
+        except Exception as e:
+            messagebox.showwarning("Warning", f"Preprocessing failed: {str(e)}\nUsing original image.")
+            return img
+
+    def preview_preprocessing(self):
+        """Show a preview window comparing original and enhanced images"""
+        if self.image is None:
+            messagebox.showinfo("Info", "Open an image first.")
+            return
+        
+        # Create preview window
+        preview_win = tk.Toplevel(self)
+        preview_win.title("Enhancement Preview")
+        preview_win.geometry("1000x500")
+        
+        # Create frames for side-by-side comparison
+        left_frame = tk.LabelFrame(preview_win, text="Original")
+        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        right_frame = tk.LabelFrame(preview_win, text="Enhanced")
+        right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=5, pady=5)
+        
+        # Get a sample region (center of image)
+        img_w, img_h = self.image.size
+        sample_size = 400
+        x0 = max(0, (img_w - sample_size) // 2)
+        y0 = max(0, (img_h - sample_size) // 2)
+        x1 = min(img_w, x0 + sample_size)
+        y1 = min(img_h, y0 + sample_size)
+        
+        # Original sample
+        original_sample = self.image.crop((x0, y0, x1, y1))
+        original_sample = original_sample.resize((400, 400), Image.BILINEAR)
+        original_tk = ImageTk.PhotoImage(original_sample)
+        
+        # Enhanced sample
+        enhanced_sample = self.preprocess_image(self.image.crop((x0, y0, x1, y1)))
+        enhanced_sample = enhanced_sample.resize((400, 400), Image.BILINEAR)
+        enhanced_tk = ImageTk.PhotoImage(enhanced_sample)
+        
+        # Display images
+        left_canvas = tk.Canvas(left_frame, width=400, height=400)
+        left_canvas.pack()
+        left_canvas.create_image(0, 0, anchor=tk.NW, image=original_tk)
+        left_canvas.image = original_tk  # Keep reference
+        
+        right_canvas = tk.Canvas(right_frame, width=400, height=400)
+        right_canvas.pack()
+        right_canvas.create_image(0, 0, anchor=tk.NW, image=enhanced_tk)
+        right_canvas.image = enhanced_tk  # Keep reference
+        
+        # Add close button
+        tk.Button(preview_win, text="Close", command=preview_win.destroy).pack(pady=5)
+
+    def compute_score(self, tile_arr, temp_arr, metric='NCC'):
+        # Apply preprocessing if enabled
+        if self.use_preprocessing.get():
+            # Convert arrays to PIL Images
+            tile_img = Image.fromarray(tile_arr.astype(np.uint8))
+            temp_img = Image.fromarray(temp_arr.astype(np.uint8))
+            
+            # Apply preprocessing
+            tile_img = self.preprocess_image(tile_img)
+            temp_img = self.preprocess_image(temp_img)
+            
+            # Convert back to arrays
+            tile_arr = np.array(tile_img)
+            temp_arr = np.array(temp_img)
+        
+        if tile_arr.ndim == 3:
+            tile_arr = tile_arr.mean(axis=2)
+        if temp_arr.ndim == 3:
+            temp_arr = temp_arr.mean(axis=2)
+        th, tw = temp_arr.shape
+        tile_img = Image.fromarray(tile_arr.astype(np.uint8))
+        tile_img = tile_img.resize((tw, th), Image.BILINEAR)
+        tile_arr = np.array(tile_img).astype(np.float32)
+        temp_arr = temp_arr.astype(np.float32)
+        if metric == 'NCC':
+            t = tile_arr
+            m = temp_arr
+            t_mean = t.mean(); m_mean = m.mean()
+            t_std = t.std() + 1e-6; m_std = m.std() + 1e-6
+            ncc = ((t - t_mean) * (m - m_mean)).mean() / (t_std * m_std)
+            ncc = max(-1.0, min(1.0, float(ncc)))
+            return ncc
+        else:
+            mse = ((tile_arr - temp_arr) ** 2).mean()
+            return float(mse)
+
+    def run_inspection(self):
+        if self.image is None:
+            messagebox.showinfo("Info", "Open an image first.")
+            return
+        if self.template is None:
+            messagebox.showinfo("Info", "Set master template (ROI) first.")
+            return
+        tile_w = int(self.tile_w.get()); tile_h = int(self.tile_h.get())
+        pitch_x = int(self.pitch_x.get()); pitch_y = int(self.pitch_y.get())
+        rows = int(self.rows.get()); cols = int(self.cols.get())
+        ox = int(self.offset_x.get()); oy = int(self.offset_y.get())
+        metric = self.metric.get()
+        thr = float(self.threshold.get())
+
+        img = self.image
+        img_w, img_h = img.size
+        img_arr = np.array(img)
+        temp_arr = np.array(self.template)
+
+        results = []
+        overlays = []
+
+        for r in range(rows):
+            for c in range(cols):
+                if self.map_mask is not None:
+                    if r >= self.map_mask.shape[0] or c >= self.map_mask.shape[1] or self.map_mask[r, c] == 0:
+                        continue
+                x = ox + c * pitch_x
+                y = oy + r * pitch_y
+                x0 = x; y0 = y
+                x1 = x0 + tile_w; y1 = y0 + tile_h
+                if x0 < 0 or y0 < 0 or x1 > img_w or y1 > img_h:
+                    continue
+                tile = img_arr[y0:y1, x0:x1]
+                score = self.compute_score(tile, temp_arr, metric)
+                if metric == 'NCC':
+                    passed = score >= thr
+                else:
+                    passed = score <= thr
+                results.append({
+                    'row': r,
+                    'col': c,
+                    'x0': x0, 'y0': y0, 'x1': x1, 'y1': y1,
+                    'score': score,
+                    'pass': passed,
+                    'metric': metric
+                })
+                overlays.append((x0, y0, x1, y1, passed, score))
+
+        if not results:
+            messagebox.showinfo("Info", "No units evaluated. Check parameters.")
+            return
+        self.results_df = pd.DataFrame(results)
+        self.overlay_boxes = overlays
+        self.update_canvas_image()
+        self.status.set(f"Inspected {len(results)} units. PASS: {int(self.results_df['pass'].sum())} | FAIL: {int((~self.results_df['pass']).sum())}")
+
+    def redraw_overlays(self, scale=1.0):
+        for (x0, y0, x1, y1, passed, score) in self.overlay_boxes:
+            cx0, cy0 = self.image_to_canvas_coords(x0, y0)
+            cx1, cy1 = self.image_to_canvas_coords(x1, y1)
+            color = '#00FF00' if passed else '#FF3B30'
+            self.canvas.create_rectangle(cx0, cy0, cx1, cy1, outline=color, width=2)
+            self.canvas.create_text(cx0+4, cy0+12, anchor='w', fill=color, text=f"{score:.3f}")
+
+    def export_csv(self):
+        if self.results_df is None or self.results_df.empty:
+            messagebox.showinfo("Info", "No results to export. Run inspection first.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")], title="Save results CSV")
+        if not path:
+            return
+        try:
+            self.results_df.to_csv(path, index=False)
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to save CSV: {e}")
+            return
+        self.status.set(f"Results saved: {os.path.basename(path)}")
+
+if __name__ == '__main__':
+    app = InspectionApp()
+    app.mainloop()
